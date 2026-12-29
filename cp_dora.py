@@ -168,6 +168,7 @@ def repo_dora(repo, since, until, token, max_deploys=400):
     any_deployments = False
 
     window_start = since
+    oldest_counted = None
     stop = False
     for page in _paginate(url, token, {"per_page": 100}):
         any_deployments = any_deployments or len(page) > 0
@@ -178,14 +179,17 @@ def repo_dora(repo, since, until, token, max_deploys=400):
                     or PROD_ENV_RE.search(dep.get("environment") or "")):
                 continue
             created = parse_gh_time(dep["created_at"])
+            if created > until:
+                continue  # made while the report was running
             if created < since:
                 stop = True
                 break
-            n_deploys += 1
             if n_deploys >= max_deploys:
-                window_start = created  # older deployments were not counted
+                window_start = oldest_counted  # this one and older are left out
                 stop = True
                 break
+            n_deploys += 1
+            oldest_counted = created
             try:
                 _, statuses = _api_get(
                     f"https://api.github.com/repos/{OWNER}/{repo}"

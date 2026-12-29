@@ -114,20 +114,24 @@ def app_dora(app, since, until, token, max_deploys=400):
     outcomes = []  # (time, "ok"|"fail") per deployment, for MTTR
 
     window_start = since
+    oldest_counted = None
     stop = False
     for page in _paginate(url, token, {"per_page": 100, "environment": env}):
         if stop:
             break
         for dep in page:  # newest first
             created = parse_gh_time(dep["created_at"])
+            if created > until:
+                continue  # made while the report was running
             if created < since:
                 stop = True
                 break
-            n_deploys += 1
             if n_deploys >= max_deploys:
-                window_start = created  # older deployments were not counted
+                window_start = oldest_counted  # this one and older are left out
                 stop = True
                 break
+            n_deploys += 1
+            oldest_counted = created
 
             try:
                 _, statuses = _api_get(

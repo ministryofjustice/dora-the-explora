@@ -74,3 +74,17 @@ def test_df_is_zero_without_deployments_in_the_window(compute):
 
 def test_deployments_per_day_floors_the_window_at_one_day():
     assert deployments_per_day(3, SINCE, SINCE + timedelta(hours=6)) == 3
+
+
+def test_df_ignores_deployments_after_the_window(compute):
+    result = compute([datetime(2026, 3, 31), datetime(2026, 4, 2)])
+    assert result["deploys"] == 1
+    assert result["df_per_day"] == pytest.approx(1 / 90)
+
+
+def test_df_covers_the_whole_window_when_the_cap_leaves_nothing_out(compute):
+    # Exactly as many deployments as the cap, all in the last 30 of 90 days.
+    created = [UNTIL - timedelta(days=n) for n in range(1, 31)]
+    result = compute(created, max_deploys=30)
+    assert result["deploys"] == 30
+    assert result["df_per_day"] == pytest.approx(30 / 90)
