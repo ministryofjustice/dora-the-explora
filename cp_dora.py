@@ -16,7 +16,7 @@ and emit NONE. This tool therefore performs a capability check per repo and
 clearly reports "no GitHub deployment signal" rather than silently miscounting.
 For repos that DO emit deployments, over the requested window:
 
-  * Deployment Frequency  -- successful production deployments per day.
+  * Deployment Frequency  -- successful production deployments per day of the window.
   * Lead Time for Change  -- deployed commit author-date -> prod deploy success.
   * Change Failure Rate   -- share of conclusive prod deployments hitting error.
   * Mean Time to Recovery -- failed prod deployment -> next successful one.
@@ -39,13 +39,18 @@ import re
 import statistics
 import sys
 import time
-from collections import defaultdict
 from datetime import datetime
 
 import requests
 
 import github_api
-from metrics_common import OWNER, configure_logger, get_access_token
+from metrics_common import (
+    OWNER,
+    configure_logger,
+    deployments_per_day,
+    get_access_token,
+    utc_now,
+)
 
 CP_REPO = "cloud-platform-environments"
 LIVE_PREFIX = "namespaces/live.cloud-platform.service.justice.gov.uk/"
@@ -61,10 +66,6 @@ MIN_DEPLOYS = 10
 
 def parse_gh_time(value):
     return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
-
-
-def month_key(dt):
-    return dt.strftime("%Y-%m")
 
 
 def _api_get(url, token, params=None, max_tries=6):
@@ -156,10 +157,9 @@ def enumerate_cp_repos(token, limit=None):
     return sorted(repos)
 
 
-def repo_dora(repo, since, token, max_deploys=400):
+def repo_dora(repo, since, until, token, max_deploys=400):
     """Compute DORA for one CP repo, or flag no deployment signal."""
     url = f"https://api.github.com/repos/{OWNER}/{repo}/deployments"
-    monthly = defaultdict(int)
     lead_times = []
     n_deploys = 0
     n_conclusive = 0
@@ -167,6 +167,8 @@ def repo_dora(repo, since, token, max_deploys=400):
     outcomes = []
     any_deployments = False
 
+    window_start = since
+    oldest_counted = None
     stop = False
     for page in _paginate(url, token, {"per_page": 100}):
         any_deployments = any_deployments or len(page) > 0
@@ -177,14 +179,17 @@ def repo_dora(repo, since, token, max_deploys=400):
                     or PROD_ENV_RE.search(dep.get("environment") or "")):
                 continue
             created = parse_gh_time(dep["created_at"])
+            if created > until:
+                continue  # made while the report was running
             if created < since:
                 stop = True
                 break
-            n_deploys += 1
-            monthly[month_key(created)] += 1
             if n_deploys >= max_deploys:
+                window_start = oldest_counted  # this one and older are left out
                 stop = True
                 break
+            n_deploys += 1
+            oldest_counted = created
             try:
                 _, statuses = _api_get(
                     f"https://api.github.com/repos/{OWNER}/{repo}"
@@ -232,10 +237,9 @@ def repo_dora(repo, since, token, max_deploys=400):
             recoveries.append((t - open_fail).total_seconds())
             open_fail = None
 
-    span_days = max(1, len(monthly) * 30) if monthly else 1
     return {
         "repo": repo, "signal": True, "deploys": n_deploys,
-        "df_per_day": n_deploys / span_days,
+        "df_per_day": deployments_per_day(n_deploys, window_start, until),
         "lead_time_median_h": (statistics.median(lead_times) / 3600
                                if lead_times else None),
         "cfr_pct": (100 * n_failed / n_conclusive) if n_conclusive else None,
@@ -259,6 +263,7 @@ def main():
     args = parser.parse_args()
 
     since = datetime.strptime(args.since, "%Y-%m-%d")
+    until = utc_now()
     token = get_access_token()
     logger = configure_logger()
 
@@ -270,7 +275,7 @@ def main():
     for i, repo in enumerate(repos):
         print(f"[{i+1}/{len(repos)}] {repo}", file=sys.stderr)
         try:
-            results.append(repo_dora(repo, since, token))
+            results.append(repo_dora(repo, since, until, token))
         except Exception as e:
             print(f"  skip {repo}: {e}", file=sys.stderr)
 
@@ -305,7 +310,8 @@ def format_report(results, since):
 
     lines = [
         "# DORA metrics for Cloud Platform tenants",
-        f"Production deployments since **{since}**.",
+        f"Production deployments since **{since}**. DF/day is the average over every "
+        f"day since then.",
         "",
         f"- **{len(results)}** tenant repos checked: **{len(with_signal)}** emit "
         f"GitHub Deployments, **{len(no_signal)}** do not (Concourse/kubectl etc, "

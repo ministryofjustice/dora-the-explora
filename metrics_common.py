@@ -11,7 +11,7 @@ import json
 import logging
 import os
 from collections import namedtuple
-from datetime import datetime
+from datetime import datetime, timezone
 
 OWNER = "ministryofjustice"
 
@@ -75,6 +75,21 @@ def load_team_config(path):
         repos=data["repos"],
         excluded_workflows=data.get("excluded_workflows", []),
     )
+
+
+def utc_now():
+    """Return the current UTC time, naive like the parsed GitHub timestamps."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
+
+
+def deployments_per_day(n_deploys, start, end):
+    """Average deployments per day over the whole of ``start`` to ``end``.
+
+    Every application in a report shares the same window, so equal counts give
+    equal rates however the deployments are spread within it.
+    """
+    days = (end - start).total_seconds() / 86400
+    return n_deploys / max(days, 1.0)  # avoid inflating a window under a day
 
 
 def configure_logger():

@@ -9,8 +9,8 @@ genuine production release (approved via the environment's deployment gate) --
 a much cleaner signal than counting CI runs.
 
 Per application, over the requested window:
-  * Deployment Frequency  -- successful production deployments per day, from
-    deployment OBJECTS (which persist for years).
+  * Deployment Frequency  -- successful production deployments per day of the
+    window, from deployment OBJECTS (which persist for years).
   * Lead Time for Change  -- median time from the deployed commit (author date)
     to the production deployment succeeding. Needs the deployment's statuses,
     which GitHub prunes after ~90 days, so this covers the recent window.
@@ -34,13 +34,18 @@ import argparse
 import statistics
 import sys
 import time
-from collections import defaultdict
 from datetime import datetime
 
 import requests
 
 import github_api
-from metrics_common import OWNER, configure_logger, get_access_token
+from metrics_common import (
+    OWNER,
+    configure_logger,
+    deployments_per_day,
+    get_access_token,
+    utc_now,
+)
 
 MPE_REPO = "modernisation-platform-environments"
 SUCCESS_STATE = "success"
@@ -51,10 +56,6 @@ MIN_DEPLOYS = 10  # apps with fewer production deployments are reported but flag
 def parse_gh_time(value):
     """Parse a GitHub timestamp, tolerating both 'Z' and numeric offsets."""
     return datetime.fromisoformat(value.replace("Z", "+00:00")).replace(tzinfo=None)
-
-
-def month_key(dt):
-    return dt.strftime("%Y-%m")
 
 
 def _api_get(url, token, params=None, max_tries=6):
@@ -101,32 +102,36 @@ def enumerate_apps(token):
     return sorted(item["name"] for item in contents if item["type"] == "dir")
 
 
-def app_dora(app, since, token, max_deploys=400):
+def app_dora(app, since, until, token, max_deploys=400):
     """Compute the four DORA metrics for one MPE application."""
     env = f"{app}-production"
     url = f"https://api.github.com/repos/{OWNER}/{MPE_REPO}/deployments"
 
-    monthly = defaultdict(int)
     lead_times = []
     n_deploys = 0
     n_conclusive = 0
     n_failed = 0
     outcomes = []  # (time, "ok"|"fail") per deployment, for MTTR
 
+    window_start = since
+    oldest_counted = None
     stop = False
     for page in _paginate(url, token, {"per_page": 100, "environment": env}):
         if stop:
             break
         for dep in page:  # newest first
             created = parse_gh_time(dep["created_at"])
+            if created > until:
+                continue  # made while the report was running
             if created < since:
                 stop = True
                 break
-            n_deploys += 1
-            monthly[month_key(created)] += 1
             if n_deploys >= max_deploys:
+                window_start = oldest_counted  # this one and older are left out
                 stop = True
                 break
+            n_deploys += 1
+            oldest_counted = created
 
             try:
                 _, statuses = _api_get(
@@ -171,11 +176,10 @@ def app_dora(app, since, token, max_deploys=400):
             recoveries.append((t - open_fail).total_seconds())
             open_fail = None
 
-    span_days = max(1, len(monthly) * 30) if monthly else 1
     return {
         "app": app,
         "deploys": n_deploys,
-        "df_per_day": n_deploys / span_days,
+        "df_per_day": deployments_per_day(n_deploys, window_start, until),
         "lead_time_median_h": (statistics.median(lead_times) / 3600
                                if lead_times else None),
         "cfr_pct": (100 * n_failed / n_conclusive) if n_conclusive else None,
@@ -197,6 +201,7 @@ def main():
     args = parser.parse_args()
 
     since = datetime.strptime(args.since, "%Y-%m-%d")
+    until = utc_now()
     token = get_access_token()
     logger = configure_logger()
 
@@ -206,7 +211,7 @@ def main():
     for i, app in enumerate(apps):
         print(f"[{i+1}/{len(apps)}] {app}", file=sys.stderr)
         try:
-            results.append(app_dora(app, since, token))
+            results.append(app_dora(app, since, until, token))
         except Exception as e:
             print(f"  skip {app}: {e}", file=sys.stderr)
 
@@ -240,7 +245,8 @@ def format_report(results, since):
 
     lines = [
         "# DORA metrics for MPE applications",
-        f"Production deployments since **{since}**.",
+        f"Production deployments since **{since}**. DF/day is the average over every "
+        f"day since then.",
         "",
         f"- **{len(active)}** applications with ≥{MIN_DEPLOYS} production "
         f"deployments (shown below); {len(low_n)} with fewer, {len(no_deploys)} "
